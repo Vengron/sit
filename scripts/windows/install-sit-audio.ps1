@@ -12,6 +12,8 @@
 #                Windows default input)
 # -ConfigureTeams  also point new Teams at "Voicemeeter Input" / the microphone
 #                (closes and restarts Teams; refused while a microphone is in use)
+# -AutoRecord on|off  record Teams, Zoom and Google Meet calls in SIT by themselves
+#                (off unless turned on; further settings under "autoRecord" in config.json)
 # -Uninstall     stop the watcher and remove the task and its files
 #
 # Re-running keeps the values of a previous install that are not given again.
@@ -20,6 +22,7 @@ param(
   [string]$Speakers,
   [string]$Microphone,
   [switch]$ConfigureTeams,
+  [ValidateSet('on', 'off')][string]$AutoRecord,
   [switch]$Uninstall
 )
 $ErrorActionPreference = 'Stop'
@@ -78,16 +81,25 @@ if (-not $Microphone) {
 }
 if (-not $Speakers -or -not $Microphone) { throw 'Could not detect speakers and microphone; pass -Speakers and -Microphone.' }
 
+# Auto-recording settings: kept from a previous install (with any edits made there),
+# defaults otherwise; -AutoRecord only switches it on or off.
+$autoCfg = if ($old -and $old.autoRecord) { $old.autoRecord } else {
+  [pscustomobject]@{ enabled = $false; language = ''; folder = 'Meetings'; stopAfterSeconds = 30 }
+}
+if ($AutoRecord) { $autoCfg.enabled = ($AutoRecord -eq 'on') }
+
 [pscustomobject]@{
   headphones  = @($Headphones)
   speakers    = $Speakers
   microphone  = $Microphone
   recordInput = 'Voicemeeter Out B1'
-} | ConvertTo-Json | Set-Content $configPath -Encoding UTF8
+  autoRecord  = $autoCfg
+} | ConvertTo-Json -Depth 6 | Set-Content $configPath -Encoding UTF8
 "Configuration: $configPath"
 "  headphones: $(if ($Headphones) { $Headphones -join ', ' } else { '(none)' })"
 "  speakers:   $Speakers"
 "  microphone: $Microphone"
+"  meeting auto-recording: $(if ($autoCfg.enabled) { "on (folder '$($autoCfg.folder)')" } else { 'off' })"
 
 # The watcher runs hidden at logon; conhost --headless avoids a console flash.
 Stop-Watcher

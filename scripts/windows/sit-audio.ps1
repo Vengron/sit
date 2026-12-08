@@ -13,6 +13,13 @@
 # "headphones" in config.json, else "speakers". The default output is switched
 # only when that choice changes, so a device picked by hand is left alone.
 #
+# With "autoRecord" enabled in config.json, the watcher also records meetings:
+# when Teams, Zoom or a browser showing a Google Meet call opens the microphone,
+# it starts a SIT recording of RDP Source; some seconds after the app lets go of
+# the microphone it saves it as "Meetings/<App> <date> <time>" and starts the
+# transcription, as Stop & Save does. It never stops a recording it did not
+# start, and never starts while SIT holds an unsaved one.
+#
 #   sit-audio.ps1               apply once and print what was set
 #   sit-audio.ps1 -Watch        keep it applied (the "SIT audio" logon task)
 #   sit-audio.ps1 -ListDevices  print the audio devices as JSON (used by the installer)
@@ -107,6 +114,76 @@ namespace SitAudio {
       Marshal.ThrowExceptionForHR(p.SetDefaultEndpoint(id, role));
     }
   }
+
+  // Audio sessions (what the volume mixer shows): which processes are capturing
+  // from an input right now. Documented API; used to see that a call is running.
+  [Guid("77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionManager2 {
+    int GetAudioSessionControl(IntPtr guid, int flags, out IntPtr control);
+    int GetSimpleAudioVolume(IntPtr guid, int flags, out IntPtr volume);
+    int GetSessionEnumerator(out IAudioSessionEnumerator sessions);
+  }
+  [Guid("E2F5BB11-0570-40CA-ACDD-3AA01277DEE8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionEnumerator {
+    int GetCount(out int count);
+    int GetSession(int i, [MarshalAs(UnmanagedType.IUnknown)] out object session);
+  }
+  [Guid("bfb7ff88-7239-4fc9-8fa2-07c950be9c6d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+  interface IAudioSessionControl2 {
+    int GetState(out int state);   // 0 inactive, 1 active, 2 expired
+    int GetDisplayName(out IntPtr s); int SetDisplayName(IntPtr s, IntPtr ctx);
+    int GetIconPath(out IntPtr s); int SetIconPath(IntPtr s, IntPtr ctx);
+    int GetGroupingParam(out Guid g); int SetGroupingParam(ref Guid g, IntPtr ctx);
+    int RegisterAudioSessionNotification(IntPtr n); int UnregisterAudioSessionNotification(IntPtr n);
+    int GetSessionIdentifier(out IntPtr s); int GetSessionInstanceIdentifier(out IntPtr s);
+    int GetProcessId(out int pid);
+  }
+
+  public static class Capture {
+    // Process ids with an active capture session on any active input.
+    public static List<int> ActivePids() {
+      var pids = new List<int>();
+      var e = (IMMDeviceEnumerator)new MMDeviceEnumerator();
+      IMMDeviceCollection c; e.EnumAudioEndpoints(1, 1, out c);
+      int n; c.GetCount(out n);
+      var iid = typeof(IAudioSessionManager2).GUID;
+      for (int i = 0; i < n; i++) {
+        IMMDevice d; c.Item(i, out d);
+        object o; if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) continue;   // CLSCTX_ALL
+        IAudioSessionEnumerator sessions; ((IAudioSessionManager2)o).GetSessionEnumerator(out sessions);
+        int count; sessions.GetCount(out count);
+        for (int j = 0; j < count; j++) {
+          object s; sessions.GetSession(j, out s);
+          var sc = s as IAudioSessionControl2; if (sc == null) continue;
+          int state, pid; sc.GetState(out state); sc.GetProcessId(out pid);
+          if (state == 1 && pid != 0 && !pids.Contains(pid)) pids.Add(pid);
+        }
+      }
+      return pids;
+    }
+  }
+
+  // Titles of the visible top-level windows of some processes: a browser's
+  // windows all belong to one process, whose MainWindowTitle shows only one.
+  public static class Windows {
+    delegate bool EnumProc(IntPtr h, IntPtr l);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, System.Text.StringBuilder s, int n);
+    public static List<string> Titles(int[] pids) {
+      var wanted = new HashSet<int>(pids); var titles = new List<string>();
+      EnumWindows((h, l) => {
+        int pid; GetWindowThreadProcessId(h, out pid);
+        if (wanted.Contains(pid) && IsWindowVisible(h)) {
+          var s = new System.Text.StringBuilder(512); GetWindowText(h, s, 512);
+          if (s.Length > 0) titles.Add(s.ToString());
+        }
+        return true;
+      }, IntPtr.Zero);
+      return titles;
+    }
+  }
 }
 '@
 
@@ -128,6 +205,24 @@ $Speakers = $cfg.speakers
 $Microphone = $cfg.microphone
 $RecordInput = if ($cfg.recordInput) { $cfg.recordInput } else { 'Voicemeeter Out B1' }
 if (-not $Speakers -or -not $Microphone) { throw "config.json needs 'speakers' and 'microphone'." }
+
+# Meeting auto-recording. "match": process names (without .exe) of the app; a
+# capturing process matches when it or one of its parents has such a name, since
+# browsers and WebView2 apps capture in a helper process. "title": a window title
+# one of the app's windows must show when the recording starts.
+$auto = $cfg.autoRecord
+$AutoRecord = [bool]($auto -and $auto.enabled)
+$AutoLanguage = if ($auto -and $null -ne $auto.language) { [string]$auto.language } else { '' }   # '' = detect
+$AutoFolder = if ($auto -and $auto.folder) { $auto.folder } else { 'Meetings' }
+$AutoStopAfter = if ($auto -and $auto.stopAfterSeconds) { [int]$auto.stopAfterSeconds } else { 30 }
+$AutoMic = if ($auto -and $auto.microphone) { $auto.microphone } else { 'RDPSource' }
+$SitUrl = if ($auto -and $auto.sitUrl) { $auto.sitUrl.TrimEnd('/') } else { 'http://127.0.0.1:47831' }
+$MeetingApps = if ($auto -and $auto.apps) { @($auto.apps) } else { @(
+  [pscustomobject]@{ name = 'Teams'; match = @('ms-teams', 'Teams') },
+  [pscustomobject]@{ name = 'Zoom'; match = @('Zoom') },
+  [pscustomobject]@{ name = 'Meet'; match = @('chrome', 'msedge', 'firefox', 'brave')
+                     title = @('Meet - *', "Meet $([char]0x2013) *", 'Google Meet - *') }
+) }
 
 # --- Voicemeeter Remote API --------------------------------------------------
 $vmDir = @('C:\Program Files (x86)\VB\Voicemeeter', 'C:\Program Files\VB\Voicemeeter') |
@@ -257,6 +352,113 @@ function Sync {
   "A1=$out; mic=$mic; default input=$($rec.Name); default output=$($winOut.Name)"
 }
 
+# --- Meeting auto-recording ----------------------------------------------------
+function Toast([string]$title, [string]$text) {
+  try {
+    [void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+    [void][Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime]
+    $esc = { param($s) [Security.SecurityElement]::Escape($s) }
+    $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+    $xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$(& $esc $title)</text><text>$(& $esc $text)</text></binding></visual></toast>")
+    $appId = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe'
+    [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show(
+      [Windows.UI.Notifications.ToastNotification]::new($xml))
+  } catch { Log "Notification failed: $($_.Exception.Message)" }
+}
+
+function Sit([string]$path, $body) {
+  if ($null -eq $body) { return Invoke-RestMethod -Uri "$SitUrl$path" -TimeoutSec 15 }
+  Invoke-RestMethod -Uri "$SitUrl$path" -Method Post -TimeoutSec 60 -ContentType 'application/json' `
+    -Body ([Text.Encoding]::UTF8.GetBytes(($body | ConvertTo-Json -Compress)))
+}
+
+# For each process capturing audio now: its name and its parents' names.
+function Capturers {
+  $pids = @([SitAudio.Capture]::ActivePids())
+  if (-not $pids) { return }
+  $procs = @{}; Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name |
+    ForEach-Object { $procs[[int]$_.ProcessId] = $_ }
+  foreach ($id in $pids) {
+    $names = @(); $seen = @{}
+    while ($procs.ContainsKey($id) -and -not $seen[$id]) {
+      $seen[$id] = $true; $p = $procs[$id]
+      $names += [IO.Path]::GetFileNameWithoutExtension($p.Name)
+      $id = [int]$p.ParentProcessId
+    }
+    , $names
+  }
+}
+
+# Name of the meeting app capturing audio, or $null. $continuing names the app
+# already being recorded: its window-title check (Meet) applies only at start.
+function MeetingApp([string]$continuing) {
+  $capturers = @(Capturers)
+  foreach ($app in $MeetingApps) {
+    $exes = @($capturers | ForEach-Object { $chain = $_; $app.match | Where-Object { $chain -contains $_ } } | Select-Object -Unique)
+    if (-not $exes) { continue }
+    if (-not $app.title -or $app.name -eq $continuing) { return $app.name }
+    $pids = @(Get-Process -Name $exes -ErrorAction SilentlyContinue | ForEach-Object Id)
+    if ($pids -and @([SitAudio.Windows]::Titles([int[]]$pids) | Where-Object { $t = $_; @($app.title | Where-Object { $t -like $_ }).Count }).Count) {
+      return $app.name
+    }
+  }
+  $null
+}
+
+function SaveOurs([string]$why) {
+  $name = $script:rec.name
+  $saved = Sit '/stop' @{ folder = "$AutoFolder/$name"; filename = $name }
+  Log "Saved $($saved.path) ($why)."
+  $script:rec = $null
+  $script:pending = @{ path = $saved.path; since = Get-Date }
+  Toast 'SIT saved the meeting' "$name - transcribing now."
+}
+
+# One pass of the recording state machine; returns nothing.
+function AutoRecordPass {
+  # A saved recording whose transcription could not start yet (another job ran).
+  if ($script:pending) {
+    try {
+      [void](Sit '/transcribe' @{ path = $script:pending.path; language = $AutoLanguage; num_speakers = $null })
+      Log "Transcribing $($script:pending.path)."; $script:pending = $null
+    } catch {
+      if (((Get-Date) - $script:pending.since).TotalMinutes -gt 30) {
+        Log "Gave up starting the transcription of $($script:pending.path): $($_.Exception.Message)"; $script:pending = $null
+      }
+    }
+  }
+  $app = MeetingApp $(if ($script:rec) { $script:rec.app } else { '' })
+  $status = Sit '/recording/status' $null
+
+  if ($script:rec) {
+    if (-not $status.recording) {
+      # Ended outside the watcher: at SIT's time limit (still unsaved), or by the user.
+      if ($status.available) { SaveOurs 'SIT stopped at its time limit' }
+      else { Log 'Recording was stopped in SIT; leaving it to the user.'; $script:rec = $null }
+      return
+    }
+    if ($app) { $script:rec.lastSeen = Get-Date; return }
+    if (((Get-Date) - $script:rec.lastSeen).TotalSeconds -ge $AutoStopAfter) { SaveOurs "$($script:rec.app) released the microphone" }
+    return
+  }
+
+  if (-not $app) { $script:skipped = $null; return }
+  if ($status.recording) { return }                  # the user's own recording: not ours
+  if ($status.available) {                           # an unsaved recording would be overwritten
+    if ($script:skipped -ne $app) {
+      Log "Not recording the $app meeting: SIT holds an unsaved recording."
+      Toast 'SIT is not recording this meeting' 'Save or discard the previous recording in SIT first.'
+      $script:skipped = $app
+    }
+    return
+  }
+  $name = '{0} {1:yyyy-MM-dd HH-mm}' -f $app, (Get-Date)
+  [void](Sit '/start' @{ language = $AutoLanguage; live = $false; microphone = $AutoMic; output = ''; screen = $false })
+  $script:rec = @{ app = $app; name = $name; lastSeen = Get-Date }
+  Log "Recording the $app meeting as '$name'."
+  Toast "SIT is recording your $app meeting" 'Let the other participants know they are being recorded.'
+}
+
 if ([SitVmr]::VBVMR_Login() -lt 0) { throw 'Voicemeeter Remote login failed.' }
 $script:routed = $false
 $script:lastWinOut = $null
@@ -264,13 +466,21 @@ try {
   if (-not $Watch) { Sync; return }
   $mutex = New-Object Threading.Mutex($false, 'Local\SitAudioWatch')
   if (-not $mutex.WaitOne(0)) { return }   # another watcher is running
-  Log 'Watcher started.'
-  $lastErr = $null
+  Log "Watcher started$(if ($AutoRecord) { ' (meeting auto-recording on)' })."
+  $lastErr = $null; $lastAutoErr = $null
+  $script:rec = $null; $script:pending = $null; $script:skipped = $null
   while ($true) {
     try { [void](Sync); $lastErr = $null }
     catch {
       $m = $_.Exception.Message
       if ($m -ne $lastErr) { Log "Error: $m"; $lastErr = $m }
+    }
+    if ($AutoRecord) {
+      try { AutoRecordPass; $lastAutoErr = $null }
+      catch {
+        $m = $_.Exception.Message
+        if ($m -ne $lastAutoErr) { Log "Auto-record error: $m"; $lastAutoErr = $m }
+      }
     }
     Start-Sleep -Seconds $IntervalSeconds
   }

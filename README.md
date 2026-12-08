@@ -338,6 +338,42 @@ powershell.exe -ExecutionPolicy Bypass \
   -File "$(wslpath -w scripts/windows/install-sit-audio.ps1)" -Uninstall
 ```
 
+**Recording meetings automatically.** With `-AutoRecord on` the same watcher
+also starts SIT when a call starts:
+
+```bash
+powershell.exe -ExecutionPolicy Bypass \
+  -File "$(wslpath -w scripts/windows/install-sit-audio.ps1)" -AutoRecord on
+```
+
+A call counts as started when Teams, Zoom, or Chrome, Edge, Firefox or Brave
+captures from a microphone, which the watcher reads from the Windows audio
+sessions (what the volume mixer shows). For a browser, one of its windows must
+also be titled like a Google Meet call (`Meet - …`) when the call starts, since
+browsers use the microphone for other things too. The watcher then records
+*RDP Source* in SIT and shows a Windows notification. About 30 s after the app
+stops capturing, so a rejoin or a device switch does not split it, it saves the
+recording as `Meetings/<App> <date> <time>` and starts its transcription with
+the language detected automatically, as **Stop & Save** does. Meeting apps
+usually keep capturing while you are muted; one that does not ends the
+recording 30 s into a mute. A recording you started yourself is never
+stopped or saved by the watcher, and nothing is started while SIT holds an
+unsaved recording, which a new one would overwrite.
+
+The meeting app's speaker must be *Voicemeeter Input*, or the other side is not
+in the recording: set it once in Zoom's audio settings and in Google Meet's
+settings in the browser (`-ConfigureTeams` covers Teams). Recording starts as
+soon as the app opens the microphone, so a pre-join screen with a microphone
+preview is recorded too; trim it in the **Transcript** step. The other
+participants are not told by Teams or Zoom that SIT records them: tell them.
+
+The settings live under `autoRecord` in `config.json`: `enabled`, `language`
+(`""` detects it), `folder`, `stopAfterSeconds`, and optionally `apps`, a list
+of `{"name", "match", "title"}` that replaces the built-in one (`match` holds
+process names without `.exe`; a capturing process matches when it or one of its
+parent processes has one of them). Run the installer again after editing it: it
+restarts the watcher. `-AutoRecord off` turns it off again.
+
 ### 2. Fedora
 
 ```bash
